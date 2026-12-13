@@ -8,7 +8,10 @@ BIN="${MACOS_DIR}/AgyContextHUD"
 
 mkdir -p "${MACOS_DIR}"
 
+ARCH="$(uname -m)"
+
 swiftc -O -swift-version 5 \
+  -target "${ARCH}-apple-macosx14.0" \
   -framework Cocoa \
   -framework SwiftUI \
   "${ROOT}/Sources/TranscriptAnalyzer.swift" \
@@ -36,6 +39,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<'EOF'
   <string>APPL</string>
   <key>LSUIElement</key>
   <true/>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

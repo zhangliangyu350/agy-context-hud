@@ -11,7 +11,7 @@
   - 健康状态与交接/压缩建议条
   - 最近 6 条未归档活跃会话（展开期间可点击预览任意会话详情，收起自动回切当前会话）
 - **精准只读解析**：
-  - 扫描 `~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/brain/*/transcript.jsonl` 与 `annotations/*.pbtxt`
+  - 扫描 `~/.gemini/{antigravity,antigravity-ide,antigravity-cli}/brain/*/.system_generated/logs/transcript.jsonl` 与 `annotations/*.pbtxt`
   - 严格按 `last_user_view_time` 自动跟随 Antigravity 当前打开的会话，自动过滤已归档会话
   - 支持 rewind 去重；刚完成 `/compact` 尚未发起下一轮回复时，自动基于 Checkpoint 大小估算 `~XXk`
 - **克制的外观与控制**：自适应浅色冷白 / 深色中性主题，底部提供 `仅 AGY ✓ / 全桌面` 显示模式切换、右上角一键 `复位` 与 `退出`。
