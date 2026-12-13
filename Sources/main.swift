@@ -319,6 +319,7 @@ final class PillHostView<Content: View>: NSHostingView<Content> {
     var onClick: (() -> Void)?
     var onDragEnd: ((NSPoint) -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
+    var onLayout: (() -> Void)?
 
     private var dragStartScreen: NSPoint?
     private var dragStartOrigin: NSPoint?
@@ -326,6 +327,11 @@ final class PillHostView<Content: View>: NSHostingView<Content> {
     private var trackingArea: NSTrackingArea?
 
     var isPointerDown: Bool { dragStartScreen != nil }
+
+    override func layout() {
+        super.layout()
+        onLayout?()
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -393,9 +399,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cardAnchoredRight = true
     private var cardAnchoredTop = true
     private var isScanning = false
-    private var adjustingStripFrame = false
+    private var stripSizeQueued = false
+    private var pendingRightEdge: CGFloat? = nil
     private var adjustingCardFrame = false
-    private var lastStripWidth: CGFloat = 0
     private var pillAnchoredRight = true
     private var frozenOrder: [String] = []
     private var lastSidebarId: String? = nil
@@ -468,7 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stripHost = PillHostView(rootView: FloatingStripView(store: store))
         stripHost.sizingOptions = [.intrinsicContentSize]
         stripHost.onClick = { [weak self] in
-            self?.reconcileStripWidthIfNeeded()
+            self?.syncStripSize()
             self?.openCardFromPill()
         }
         stripHost.onDragEnd = { [weak self] pt in self?.handleStripDragEnd(pt) }
@@ -479,21 +485,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 panel.animator().alphaValue = over ? 1.0 : 0.78
             }
         }
+        stripHost.onLayout = { [weak self] in self?.scheduleStripSizeSync() }
         stripPanel.contentView = stripHost
-        stripHost.layoutSubtreeIfNeeded()
-        let fit = stripHost.fittingSize
-        let size = NSSize(width: max(80, ceil(fit.width)), height: max(28, ceil(fit.height)))
+        let size = measuredStripSize()
         let saved = savedPosition(for: size)
-        adjustingStripFrame = true
         stripPanel.setFrame(NSRect(origin: saved.origin, size: size), display: false)
-        adjustingStripFrame = false
-        lastStripWidth = size.width
         pillAnchoredRight = saved.anchoredRight
-
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(stripResized),
-            name: NSWindow.didResizeNotification, object: stripPanel
-        )
     }
 
     private func setupCardPanel() {
@@ -628,24 +625,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleStripDragEnd(_ pt: NSPoint) {
+        pendingRightEdge = nil
         let size = stripPanel.frame.size
         let rawFrame = NSRect(origin: pt, size: size)
         let targetScreen = screenFor(point: NSEvent.mouseLocation) ?? screenFor(frame: rawFrame)
         let clamped = clampOrigin(pt, size: size, on: targetScreen)
         if abs(clamped.x - pt.x) > 0.5 || abs(clamped.y - pt.y) > 0.5 {
-            adjustingStripFrame = true
             stripPanel.setFrameOrigin(clamped)
-            adjustingStripFrame = false
         }
         let finalFrame = NSRect(origin: clamped, size: size)
-        lastStripWidth = size.width
         updatePillAnchor(for: finalFrame, on: targetScreen)
         savePosition(for: finalFrame, anchoredRight: pillAnchoredRight)
     }
 
     private func syncPillAnchorFromCard() {
+        pendingRightEdge = nil
         let cFrame = cardPanel.frame
-        let pSize = stripPanel.frame.size
+        let pSize = measuredStripSize()
         let targetScreen = screenFor(frame: cFrame)
         let scr = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let raw = NSPoint(
@@ -655,10 +651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pt = clampOrigin(raw, size: pSize, on: targetScreen)
         let finalFrame = NSRect(origin: pt, size: pSize)
         pillAnchoredRight = (finalFrame.midX >= scr.midX)
-        adjustingStripFrame = true
-        stripPanel.setFrameOrigin(pt)
-        adjustingStripFrame = false
-        lastStripWidth = pSize.width
+        stripPanel.setFrame(finalFrame, display: false)
         savePosition(for: finalFrame, anchoredRight: pillAnchoredRight)
     }
 
@@ -709,40 +702,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         d.removeObject(forKey: kPosY)
         d.removeObject(forKey: kPosAnchorX)
         d.removeObject(forKey: kPosAnchoredRight)
+        pendingRightEdge = nil
         pillAnchoredRight = true
-        adjustingStripFrame = true
-        stripPanel.setFrameOrigin(defaultOrigin(for: stripPanel.frame.size, on: targetScreen))
-        adjustingStripFrame = false
+        let size = measuredStripSize()
+        let origin = defaultOrigin(for: size, on: targetScreen)
+        stripPanel.setFrame(NSRect(origin: origin, size: size), display: true)
+        stripPanel.invalidateShadow()
         updateStripVisibility()
     }
 
-    @objc private func stripResized() {
-        guard !adjustingStripFrame else { return }
-        if stripHost.isPointerDown {
-            stripPanel.invalidateShadow()
-            return
-        }
-        reconcileStripWidthIfNeeded()
+    private func measuredStripSize() -> NSSize {
+        stripHost.layoutSubtreeIfNeeded()
+        let intrinsic = stripHost.intrinsicContentSize
+        let fit = stripHost.fittingSize
+        let w = max(intrinsic.width.isFinite ? intrinsic.width : 0, fit.width)
+        let h = max(intrinsic.height.isFinite ? intrinsic.height : 0, fit.height)
+        return NSSize(width: max(80, ceil(w)), height: max(28, ceil(h)))
     }
 
-    private func reconcileStripWidthIfNeeded() {
+    private func scheduleStripSizeSync() {
+        guard !stripSizeQueued else { return }
+        stripSizeQueued = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.stripSizeQueued = false
+            self.syncStripSize()
+        }
+    }
+
+    private func syncStripSize() {
+        let newSize = measuredStripSize()
         let frame = stripPanel.frame
-        let newW = frame.width
-        defer {
-            lastStripWidth = newW
-            stripPanel.invalidateShadow()
+        let sizeChanged = abs(frame.width - newSize.width) > 0.5 || abs(frame.height - newSize.height) > 0.5
+        let hasPendingAnchor = (!stripHost.isPointerDown && pendingRightEdge != nil)
+        guard sizeChanged || hasPendingAnchor else { return }
+
+        var targetOrigin = frame.origin
+        if stripHost.isPointerDown {
+            if pillAnchoredRight && pendingRightEdge == nil { pendingRightEdge = frame.maxX }
+        } else {
+            let anchorRightX = pendingRightEdge ?? frame.maxX
+            pendingRightEdge = nil
+            if pillAnchoredRight {
+                targetOrigin.x = anchorRightX - newSize.width
+            }
+            targetOrigin = clampOrigin(targetOrigin, size: newSize, on: screenFor(frame: frame))
         }
-        guard lastStripWidth > 0 else { return }
-        var target = frame.origin
-        if pillAnchoredRight && abs(newW - lastStripWidth) > 0.5 {
-            target.x += (lastStripWidth - newW)
-        }
-        target = clampOrigin(target, size: frame.size, on: screenFor(frame: frame))
-        if abs(target.x - frame.origin.x) > 0.5 || abs(target.y - frame.origin.y) > 0.5 {
-            adjustingStripFrame = true
-            stripPanel.setFrameOrigin(target)
-            adjustingStripFrame = false
-        }
+
+        stripPanel.setFrame(NSRect(origin: targetOrigin, size: newSize), display: true)
+        stripPanel.invalidateShadow()
     }
 
     @objc private func frontChanged() {
@@ -763,6 +771,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if !store.onlyInAgy || isAgyFront() {
+            syncStripSize()
             stripPanel.alphaValue = stripPanel.frame.contains(NSEvent.mouseLocation) ? 1.0 : 0.78
             stripPanel.orderFrontRegardless()
         } else {
@@ -798,9 +807,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let newCount = min(nextRecent.count, 6)
                 if self.store.recent != nextRecent {
                     self.store.recent = nextRecent
+                    self.scheduleStripSizeSync()
                     if self.isCardOpen && oldCount != newCount {
                         DispatchQueue.main.async { [weak self] in self?.resizeCardPreservingAnchor() }
                     }
+                } else {
+                    self.scheduleStripSizeSync()
                 }
             }
         }
