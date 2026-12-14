@@ -400,19 +400,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cardAnchoredTop = true
     private var isScanning = false
     private var stripSizeQueued = false
-    private var pendingRightEdge: CGFloat? = nil
     private var adjustingCardFrame = false
     private var pillAnchoredRight = true
+    private var pillAnchoredTop = true
+    private var pillOffsetX: CGFloat = 16
+    private var pillOffsetY: CGFloat = 16
+    private var lastFollowedDisplayID: CGDirectDisplayID? = nil
+    private var lastStripDisplayID: CGDirectDisplayID? = nil
+    private var screenFollowWork: DispatchWorkItem? = nil
     private var frozenOrder: [String] = []
     private var lastSidebarId: String? = nil
     private var clickMonitor: Any?
+    private var mouseUpMonitor: Any?
     private var timer: Timer?
 
     private let kOnlyAgy = "onlyShowInAntigravity"
-    private let kPosX = "pillOriginX"
-    private let kPosY = "pillOriginY"
-    private let kPosAnchorX = "pillAnchorX"
+    private let kPosOffsetX = "pillOffsetX"
+    private let kPosOffsetY = "pillOffsetY"
     private let kPosAnchoredRight = "pillAnchoredRight"
+    private let kPosAnchoredTop = "pillAnchoredTop"
+    private let kLegacyPosX = "pillOriginX"
+    private let kLegacyPosY = "pillOriginY"
+    private let kLegacyPosAnchorX = "pillAnchorX"
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let bid = Bundle.main.bundleIdentifier ?? "local.agy.context-hud"
@@ -445,14 +454,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(frontChanged),
             name: NSWorkspace.didActivateApplicationNotification, object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(spaceChanged),
+            name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil
+        )
         NotificationCenter.default.addObserver(
             self, selector: #selector(cardMoved),
             name: NSWindow.didMoveNotification, object: cardPanel
         )
+        mouseUpMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp]) { [weak self] _ in
+            guard let self = self, NSScreen.screens.count > 1, !self.isCardOpen, !self.stripHost.isPointerDown else { return }
+            if self.store.onlyInAgy && !self.isAgyFront() { return }
+            self.scheduleScreenFollow(delay: 0.08)
+        }
 
         refresh(force: true)
         timer = Timer.scheduledTimer(withTimeInterval: 1.2, repeats: true) { [weak self] _ in self?.refresh() }
         updateStripVisibility()
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        screenFollowWork?.cancel()
+        if let m = clickMonitor { NSEvent.removeMonitor(m); clickMonitor = nil }
+        if let m = mouseUpMonitor { NSEvent.removeMonitor(m); mouseUpMonitor = nil }
     }
 
     private func setupStripPanel() {
@@ -488,9 +516,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stripHost.onLayout = { [weak self] in self?.scheduleStripSizeSync() }
         stripPanel.contentView = stripHost
         let size = measuredStripSize()
-        let saved = savedPosition(for: size)
-        stripPanel.setFrame(NSRect(origin: saved.origin, size: size), display: false)
-        pillAnchoredRight = saved.anchoredRight
+        let legacyScreen = loadRelativeAnchor(for: size)
+        let observedScreen = activeTargetScreen() ?? agyWindowScreen()
+        let initialScreen = observedScreen ?? legacyScreen ?? NSScreen.main ?? NSScreen.screens.first
+        lastFollowedDisplayID = displayID(of: observedScreen)
+        let origin = originFor(size: size, on: initialScreen)
+        stripPanel.setFrame(NSRect(origin: origin, size: size), display: false)
+        lastStripDisplayID = displayID(of: initialScreen)
     }
 
     private func setupCardPanel() {
@@ -522,10 +554,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fit = cardHost.fittingSize
         let w = ceil(fit.width), h = ceil(fit.height)
         let pFrame = stripPanel.frame
-        let scr = (stripPanel.screen ?? screenFor(frame: pFrame))?.visibleFrame
+        let scr = screenFor(frame: pFrame)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        pillAnchoredRight = (pFrame.midX >= scr.midX)
-        cardAnchoredRight = pillAnchoredRight
+        cardAnchoredRight = (pFrame.midX >= scr.midX)
 
         var x = cardAnchoredRight ? (pFrame.maxX - w) : pFrame.minX
         x = max(scr.minX + 8, min(scr.maxX - w - 8, x))
@@ -582,7 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let w = ceil(fit.width), h = ceil(fit.height)
         let cur = cardPanel.frame
         guard abs(cur.width - w) > 0.5 || abs(cur.height - h) > 0.5 else { return }
-        let scr = (cardPanel.screen ?? screenFor(frame: cur))?.visibleFrame
+        let scr = screenFor(frame: cur)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let x = max(scr.minX + 8, min(scr.maxX - w - 8, cur.minX))
         let rawY = cardAnchoredTop ? (cur.maxY - h) : cur.minY
@@ -593,11 +624,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cardPanel.invalidateShadow()
     }
 
+    private func displayID(of screen: NSScreen?) -> CGDirectDisplayID? {
+        guard let num = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+        return CGDirectDisplayID(num.uint32Value)
+    }
+
+    private func screen(forDisplayID id: CGDirectDisplayID?) -> NSScreen? {
+        guard let id = id else { return nil }
+        return NSScreen.screens.first(where: { displayID(of: $0) == id })
+    }
+
     private func screenFor(point: NSPoint) -> NSScreen? {
         NSScreen.screens.first(where: { $0.frame.contains(point) })
     }
 
-    private func screenFor(frame: NSRect) -> NSScreen? {
+    private func intersectingScreen(for frame: NSRect) -> NSScreen? {
         var best: NSScreen? = nil
         var bestArea: CGFloat = 0
         for s in NSScreen.screens {
@@ -607,7 +648,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if area > bestArea { bestArea = area; best = s }
             }
         }
-        return best ?? NSScreen.main ?? NSScreen.screens.first
+        return best
+    }
+
+    private func screenFor(frame: NSRect) -> NSScreen? {
+        intersectingScreen(for: frame) ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
+    private func frontmostWindowScreen(forPIDs pids: Set<pid_t>) -> NSScreen? {
+        guard !pids.isEmpty,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+              let primaryScreen = NSScreen.screens.first(where: { abs($0.frame.origin.x) < 0.5 && abs($0.frame.origin.y) < 0.5 }) ?? NSScreen.screens.first else {
+            return nil
+        }
+        let primaryH = primaryScreen.frame.height
+        for info in list {
+            guard let pidNum = info[kCGWindowOwnerPID as String] as? NSNumber,
+                  pids.contains(pid_t(pidNum.int32Value)),
+                  let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
+                  let alpha = info[kCGWindowAlpha as String] as? Double, alpha > 0.01,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary else { continue }
+            var cgRect = CGRect.zero
+            guard CGRectMakeWithDictionaryRepresentation(boundsDict as CFDictionary, &cgRect),
+                  cgRect.width > 1, cgRect.height > 1 else { continue }
+            let appKitRect = NSRect(
+                x: cgRect.origin.x,
+                y: primaryH - cgRect.maxY,
+                width: cgRect.width,
+                height: cgRect.height
+            )
+            if let screen = intersectingScreen(for: appKitRect) {
+                return screen
+            }
+        }
+        return nil
+    }
+
+    private func agyWindowScreen() -> NSScreen? {
+        if let front = NSWorkspace.shared.frontmostApplication, isAgyApp(front),
+           let s = frontmostWindowScreen(forPIDs: [front.processIdentifier]) {
+            return s
+        }
+        let pids = Set(NSWorkspace.shared.runningApplications.filter { isAgyApp($0) }.map(\.processIdentifier))
+        return frontmostWindowScreen(forPIDs: pids)
+    }
+
+    private func activeTargetScreen() -> NSScreen? {
+        let front = NSWorkspace.shared.frontmostApplication
+        if store.onlyInAgy {
+            guard isAgyFront() else { return nil }
+            return agyWindowScreen()
+        }
+        if let front = front, !isOwnApp(front) {
+            if isAgyApp(front) { return agyWindowScreen() }
+            return frontmostWindowScreen(forPIDs: [front.processIdentifier])
+        }
+        return agyWindowScreen()
     }
 
     private func clampOrigin(_ origin: NSPoint, size: NSSize, on screen: NSScreen? = nil) -> NSPoint {
@@ -618,14 +714,145 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return NSPoint(x: x, y: y)
     }
 
-    private func updatePillAnchor(for frame: NSRect, on screen: NSScreen? = nil) {
+    private func originFor(size: NSSize, on screen: NSScreen?) -> NSPoint {
+        let scr = (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let rawX = pillAnchoredRight ? (scr.maxX - pillOffsetX - size.width) : (scr.minX + pillOffsetX)
+        let rawY = pillAnchoredTop ? (scr.maxY - pillOffsetY - size.height) : (scr.minY + pillOffsetY)
+        return clampOrigin(NSPoint(x: rawX, y: rawY), size: size, on: screen)
+    }
+
+    private func updateRelativeAnchor(for frame: NSRect, on screen: NSScreen? = nil) {
         let scr = (screen ?? screenFor(frame: frame))?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         pillAnchoredRight = (frame.midX >= scr.midX)
+        pillAnchoredTop = (frame.midY >= scr.midY)
+        pillOffsetX = max(8, pillAnchoredRight ? (scr.maxX - frame.maxX) : (frame.minX - scr.minX))
+        pillOffsetY = max(8, pillAnchoredTop ? (scr.maxY - frame.maxY) : (frame.minY - scr.minY))
+    }
+
+    private func saveRelativePosition() {
+        let d = UserDefaults.standard
+        d.set(Double(pillOffsetX), forKey: kPosOffsetX)
+        d.set(Double(pillOffsetY), forKey: kPosOffsetY)
+        d.set(pillAnchoredRight, forKey: kPosAnchoredRight)
+        d.set(pillAnchoredTop, forKey: kPosAnchoredTop)
+    }
+
+    private func loadRelativeAnchor(for size: NSSize) -> NSScreen? {
+        let d = UserDefaults.standard
+        if d.object(forKey: kPosOffsetX) != nil && d.object(forKey: kPosOffsetY) != nil {
+            pillOffsetX = max(8, CGFloat(d.double(forKey: kPosOffsetX)))
+            pillOffsetY = max(8, CGFloat(d.double(forKey: kPosOffsetY)))
+            pillAnchoredRight = d.object(forKey: kPosAnchoredRight) == nil ? true : d.bool(forKey: kPosAnchoredRight)
+            pillAnchoredTop = d.object(forKey: kPosAnchoredTop) == nil ? true : d.bool(forKey: kPosAnchoredTop)
+            return nil
+        }
+        // One-time migration from legacy global-coordinate keys
+        if (d.object(forKey: kLegacyPosAnchorX) != nil || d.object(forKey: kLegacyPosX) != nil),
+           d.object(forKey: kLegacyPosY) != nil {
+            let y = d.double(forKey: kLegacyPosY)
+            let x: Double
+            if d.object(forKey: kLegacyPosAnchorX) != nil {
+                let right = d.bool(forKey: kPosAnchoredRight)
+                let anchorX = d.double(forKey: kLegacyPosAnchorX)
+                x = right ? (anchorX - Double(size.width)) : anchorX
+            } else {
+                x = d.double(forKey: kLegacyPosX)
+            }
+            let raw = NSPoint(x: x, y: y)
+            if let legacyScreen = intersectingScreen(for: NSRect(origin: raw, size: size)) {
+                let clamped = clampOrigin(raw, size: size, on: legacyScreen)
+                updateRelativeAnchor(for: NSRect(origin: clamped, size: size), on: legacyScreen)
+                saveRelativePosition()
+                return legacyScreen
+            }
+        }
+        pillOffsetX = 16
+        pillOffsetY = 16
+        pillAnchoredRight = true
+        pillAnchoredTop = true
+        return nil
+    }
+
+    private func moveStrip(to screen: NSScreen, display: Bool) {
+        let size = measuredStripSize()
+        let origin = originFor(size: size, on: screen)
+        stripPanel.setFrame(NSRect(origin: origin, size: size), display: display)
+        stripPanel.invalidateShadow()
+        lastStripDisplayID = displayID(of: screen)
+    }
+
+    private func followActiveScreen(force: Bool = false) {
+        guard !isCardOpen, !stripHost.isPointerDown else { return }
+        guard let targetScreen = activeTargetScreen(),
+              let targetID = displayID(of: targetScreen) else { return }
+        let currentID = displayID(of: intersectingScreen(for: stripPanel.frame))
+        if !force && targetID == lastFollowedDisplayID { return }
+        lastFollowedDisplayID = targetID
+        guard force || currentID != targetID else { return }
+        moveStrip(to: targetScreen, display: stripPanel.isVisible)
+        if stripPanel.isVisible {
+            stripPanel.alphaValue = stripPanel.frame.contains(NSEvent.mouseLocation) ? 1.0 : 0.78
+        }
+    }
+
+    private func scheduleScreenFollow(delay: TimeInterval) {
+        screenFollowWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.screenFollowWork = nil
+            if self.store.onlyInAgy && !self.isAgyFront() { return }
+            self.followActiveScreen()
+        }
+        screenFollowWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    @objc private func spaceChanged() {
+        guard !isCardOpen else { return }
+        if !store.onlyInAgy || isAgyFront() {
+            followActiveScreen()
+            scheduleScreenFollow(delay: 0.25)
+        }
+    }
+
+    @objc private func screensChanged() {
+        let validIDs = Set(NSScreen.screens.compactMap { displayID(of: $0) })
+        if let last = lastFollowedDisplayID, !validIDs.contains(last) { lastFollowedDisplayID = nil }
+        if let stripID = lastStripDisplayID, !validIDs.contains(stripID) { lastStripDisplayID = nil }
+
+        if !isCardOpen && !stripHost.isPointerDown {
+            let prevStripScreen = screen(forDisplayID: lastStripDisplayID) ?? intersectingScreen(for: stripPanel.frame)
+            if let target = activeTargetScreen(), let targetID = displayID(of: target) {
+                if targetID != lastFollowedDisplayID || prevStripScreen == nil {
+                    lastFollowedDisplayID = targetID
+                    moveStrip(to: target, display: stripPanel.isVisible)
+                } else if let prev = prevStripScreen {
+                    moveStrip(to: prev, display: stripPanel.isVisible)
+                }
+            } else if let fallback = prevStripScreen ?? agyWindowScreen() ?? NSScreen.main ?? NSScreen.screens.first {
+                moveStrip(to: fallback, display: stripPanel.isVisible)
+            }
+        }
+
+        if isCardOpen {
+            let cur = cardPanel.frame
+            let cardScreen = intersectingScreen(for: cur) ?? activeTargetScreen() ?? NSScreen.main ?? NSScreen.screens.first
+            let scr = cardScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let x = max(scr.minX + 8, min(scr.maxX - cur.width - 8, cur.minX))
+            let y = max(scr.minY + 8, min(scr.maxY - cur.height - 8, cur.minY))
+            adjustingCardFrame = true
+            cardPanel.setFrame(NSRect(x: x, y: y, width: cur.width, height: cur.height), display: true)
+            adjustingCardFrame = false
+            cardPanel.invalidateShadow()
+            if !cardDidMove, intersectingScreen(for: stripPanel.frame) == nil, let fallback = cardScreen {
+                moveStrip(to: fallback, display: false)
+            }
+        }
     }
 
     private func handleStripDragEnd(_ pt: NSPoint) {
-        pendingRightEdge = nil
         let size = stripPanel.frame.size
         let rawFrame = NSRect(origin: pt, size: size)
         let targetScreen = screenFor(point: NSEvent.mouseLocation) ?? screenFor(frame: rawFrame)
@@ -634,25 +861,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stripPanel.setFrameOrigin(clamped)
         }
         let finalFrame = NSRect(origin: clamped, size: size)
-        updatePillAnchor(for: finalFrame, on: targetScreen)
-        savePosition(for: finalFrame, anchoredRight: pillAnchoredRight)
+        lastStripDisplayID = displayID(of: targetScreen)
+        updateRelativeAnchor(for: finalFrame, on: targetScreen)
+        saveRelativePosition()
     }
 
     private func syncPillAnchorFromCard() {
-        pendingRightEdge = nil
         let cFrame = cardPanel.frame
         let pSize = measuredStripSize()
         let targetScreen = screenFor(frame: cFrame)
-        let scr = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let raw = NSPoint(
             x: cardAnchoredRight ? (cFrame.maxX - pSize.width) : cFrame.minX,
             y: cardAnchoredTop ? (cFrame.maxY - pSize.height) : cFrame.minY
         )
         let pt = clampOrigin(raw, size: pSize, on: targetScreen)
         let finalFrame = NSRect(origin: pt, size: pSize)
-        pillAnchoredRight = (finalFrame.midX >= scr.midX)
         stripPanel.setFrame(finalFrame, display: false)
-        savePosition(for: finalFrame, anchoredRight: pillAnchoredRight)
+        lastStripDisplayID = displayID(of: targetScreen)
+        updateRelativeAnchor(for: finalFrame, on: targetScreen)
+        saveRelativePosition()
     }
 
     @objc private func cardMoved() {
@@ -660,54 +887,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cardDidMove = true
     }
 
-    private func savePosition(for frame: NSRect, anchoredRight: Bool) {
-        let d = UserDefaults.standard
-        let anchorX = anchoredRight ? frame.maxX : frame.minX
-        d.set(Double(anchorX), forKey: kPosAnchorX)
-        d.set(anchoredRight, forKey: kPosAnchoredRight)
-        d.set(Double(frame.origin.x), forKey: kPosX)
-        d.set(Double(frame.origin.y), forKey: kPosY)
-    }
-
-    private func defaultOrigin(for size: NSSize, on screen: NSScreen? = nil) -> NSPoint {
-        let scr = (screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        return NSPoint(x: scr.maxX - size.width - 16, y: scr.maxY - size.height - 16)
-    }
-
-    private func savedPosition(for size: NSSize) -> (origin: NSPoint, anchoredRight: Bool) {
-        let d = UserDefaults.standard
-        if d.object(forKey: kPosAnchorX) != nil && d.object(forKey: kPosY) != nil {
-            let right = d.bool(forKey: kPosAnchoredRight)
-            let anchorX = d.double(forKey: kPosAnchorX)
-            let y = d.double(forKey: kPosY)
-            let raw = NSPoint(x: right ? (anchorX - size.width) : anchorX, y: y)
-            return (clampOrigin(raw, size: size), right)
-        }
-        if d.object(forKey: kPosX) != nil && d.object(forKey: kPosY) != nil {
-            let raw = NSPoint(x: d.double(forKey: kPosX), y: d.double(forKey: kPosY))
-            let clamped = clampOrigin(raw, size: size)
-            let frame = NSRect(origin: clamped, size: size)
-            let scr = screenFor(frame: frame)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            return (clamped, frame.midX >= scr.midX)
-        }
-        return (defaultOrigin(for: size), true)
-    }
-
     private func resetPos() {
-        let targetScreen = cardPanel.screen ?? stripPanel.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let fallbackFrame = isCardOpen ? cardPanel.frame : stripPanel.frame
+        let targetScreen = activeTargetScreen() ?? agyWindowScreen() ?? screenFor(frame: fallbackFrame)
         if isCardOpen { closeCard(syncAnchor: false, showStrip: false) }
         let d = UserDefaults.standard
-        d.removeObject(forKey: kPosX)
-        d.removeObject(forKey: kPosY)
-        d.removeObject(forKey: kPosAnchorX)
+        d.removeObject(forKey: kPosOffsetX)
+        d.removeObject(forKey: kPosOffsetY)
         d.removeObject(forKey: kPosAnchoredRight)
-        pendingRightEdge = nil
+        d.removeObject(forKey: kPosAnchoredTop)
+        d.removeObject(forKey: kLegacyPosX)
+        d.removeObject(forKey: kLegacyPosY)
+        d.removeObject(forKey: kLegacyPosAnchorX)
         pillAnchoredRight = true
-        let size = measuredStripSize()
-        let origin = defaultOrigin(for: size, on: targetScreen)
-        stripPanel.setFrame(NSRect(origin: origin, size: size), display: true)
-        stripPanel.invalidateShadow()
+        pillAnchoredTop = true
+        pillOffsetX = 16
+        pillOffsetY = 16
+        lastFollowedDisplayID = displayID(of: targetScreen)
+        if let scr = targetScreen {
+            moveStrip(to: scr, display: true)
+        }
         updateStripVisibility()
     }
 
@@ -734,22 +933,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let newSize = measuredStripSize()
         let frame = stripPanel.frame
         let sizeChanged = abs(frame.width - newSize.width) > 0.5 || abs(frame.height - newSize.height) > 0.5
-        let hasPendingAnchor = (!stripHost.isPointerDown && pendingRightEdge != nil)
-        guard sizeChanged || hasPendingAnchor else { return }
 
-        var targetOrigin = frame.origin
+        let targetOrigin: NSPoint
         if stripHost.isPointerDown {
-            if pillAnchoredRight && pendingRightEdge == nil { pendingRightEdge = frame.maxX }
+            guard sizeChanged else { return }
+            targetOrigin = frame.origin
         } else {
-            let anchorRightX = pendingRightEdge ?? frame.maxX
-            pendingRightEdge = nil
-            if pillAnchoredRight {
-                targetOrigin.x = anchorRightX - newSize.width
-            }
-            targetOrigin = clampOrigin(targetOrigin, size: newSize, on: screenFor(frame: frame))
+            let targetScreen = screen(forDisplayID: lastStripDisplayID) ?? screenFor(frame: frame)
+            targetOrigin = originFor(size: newSize, on: targetScreen)
+            let originChanged = abs(frame.origin.x - targetOrigin.x) > 0.5 || abs(frame.origin.y - targetOrigin.y) > 0.5
+            guard sizeChanged || originChanged else { return }
         }
 
-        stripPanel.setFrame(NSRect(origin: targetOrigin, size: newSize), display: true)
+        stripPanel.setFrame(NSRect(origin: targetOrigin, size: newSize), display: stripPanel.isVisible)
         stripPanel.invalidateShadow()
     }
 
@@ -757,12 +953,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let agy = isAgyFront()
         if store.onlyInAgy && !agy && isCardOpen { closeCard() }
         updateStripVisibility()
-        if !store.onlyInAgy || agy { refresh(force: true) }
+        if !store.onlyInAgy || agy {
+            scheduleScreenFollow(delay: 0.25)
+            refresh(force: true)
+        }
+    }
+
+    private func isAgyApp(_ app: NSRunningApplication?) -> Bool {
+        guard let bid = app?.bundleIdentifier else { return false }
+        return bid == "com.google.antigravity" || bid.hasPrefix("com.google.antigravity.")
+    }
+
+    private func isOwnApp(_ app: NSRunningApplication?) -> Bool {
+        guard let bid = app?.bundleIdentifier else { return false }
+        return bid == Bundle.main.bundleIdentifier
     }
 
     private func isAgyFront() -> Bool {
-        guard let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return false }
-        return bid == "com.google.antigravity" || bid.hasPrefix("com.google.antigravity.") || bid == Bundle.main.bundleIdentifier
+        let front = NSWorkspace.shared.frontmostApplication
+        return isAgyApp(front) || isOwnApp(front)
     }
 
     private func updateStripVisibility() {
@@ -771,6 +980,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if !store.onlyInAgy || isAgyFront() {
+            followActiveScreen()
             syncStripSize()
             stripPanel.alphaValue = stripPanel.frame.contains(NSEvent.mouseLocation) ? 1.0 : 0.78
             stripPanel.orderFrontRegardless()
@@ -781,6 +991,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refresh(force: Bool = false) {
         if !force && store.onlyInAgy && !isAgyFront() && !isCardOpen { return }
+        followActiveScreen()
         guard !isScanning else { return }
         isScanning = true
         bg.async { [weak self] in
