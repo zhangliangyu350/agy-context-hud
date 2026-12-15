@@ -14,8 +14,7 @@ swiftc -O -swift-version 5 \
   -target "${ARCH}-apple-macosx14.0" \
   -framework Cocoa \
   -framework SwiftUI \
-  "${ROOT}/Sources/TranscriptAnalyzer.swift" \
-  "${ROOT}/Sources/main.swift" \
+  "${ROOT}"/Sources/*.swift \
   -o "${BIN}"
 
 cat > "${APP_DIR}/Contents/Info.plist" <<'EOF'

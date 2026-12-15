@@ -100,7 +100,10 @@ open -n ./AgyContextHUD.app
 .
 ├── Sources/
 │   ├── TranscriptAnalyzer.swift   # 本地会话日志与标注只读解析、健康度计算
-│   └── main.swift                 # 纯 SwiftUI + AppKit 悬浮胶囊、详情卡与多屏跟随控制
+│   ├── HUDViews.swift             # 自适应主题、状态存储、悬浮胶囊与详情卡 SwiftUI 视图
+│   ├── PanelHosting.swift         # 无焦点悬浮面板与点击/拖拽区分宿主视图
+│   ├── DisplayLocator.swift       # 多屏活跃窗口定位与相对四角锚点持久化
+│   └── main.swift                 # AppDelegate 生命周期编排、定时刷新与程序入口
 ├── docs/                          # README 视觉展示素材
 ├── build.sh                       # 使用 swiftc 一键编译打包 AgyContextHUD.app
 ├── README.md                      # 英文说明文档

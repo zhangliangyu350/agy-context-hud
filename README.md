@@ -102,7 +102,10 @@ Optional CLI self-test to inspect parsed recent sessions in your terminal:
 .
 ├── Sources/
 │   ├── TranscriptAnalyzer.swift   # Read-only transcript & annotation parser, health scoring
-│   └── main.swift                 # Pure SwiftUI + AppKit floating pill, card UI & multi-monitor controller
+│   ├── HUDViews.swift             # Adaptive theme, HUDStore, floating pill & detail card SwiftUI views
+│   ├── PanelHosting.swift         # Non-activating NSPanel & click-vs-drag hosting views
+│   ├── DisplayLocator.swift       # Multi-monitor window lookup & relative corner anchor persistence
+│   └── main.swift                 # AppDelegate orchestration, lifecycle & CLI self-test entry
 ├── docs/                          # README showcase assets
 ├── build.sh                       # One-step swiftc compiler & .app bundler (macOS 14+)
 ├── README.md                      # English documentation
