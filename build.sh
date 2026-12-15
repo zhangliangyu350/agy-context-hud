@@ -10,11 +10,21 @@ mkdir -p "${MACOS_DIR}"
 
 ARCH="$(uname -m)"
 
+shopt -s nullglob
+SOURCES=()
+for src in "${ROOT}"/Sources/*.swift; do
+  [[ -f "${src}" ]] && SOURCES+=("${src}")
+done
+if [[ ${#SOURCES[@]} -eq 0 ]]; then
+  echo "Error: no Swift source files found in ${ROOT}/Sources" >&2
+  exit 1
+fi
+
 swiftc -O -swift-version 5 \
   -target "${ARCH}-apple-macosx14.0" \
   -framework Cocoa \
   -framework SwiftUI \
-  "${ROOT}"/Sources/*.swift \
+  "${SOURCES[@]}" \
   -o "${BIN}"
 
 cat > "${APP_DIR}/Contents/Info.plist" <<'EOF'
